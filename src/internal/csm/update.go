@@ -573,6 +573,93 @@ func UpdateAndDeployPluginsWithContext(ctx context.Context) (string, error) {
 	return all, nil
 }
 
+// RollbackAndDeployPlugins restores the most recent pre-update plugin
+// snapshot into game_files/ and deploys it to every server, i.e. "run back
+// to the last plugin versions that worked". Pass an empty id to use the most
+// recent backup.
+func RollbackAndDeployPlugins(id string) (string, error) {
+	return RollbackAndDeployPluginsWithContext(context.Background(), id)
+}
+
+// RollbackAndDeployPluginsWithContext is like RollbackAndDeployPlugins but
+// accepts a context for cancellation between the restore and deploy phases.
+func RollbackAndDeployPluginsWithContext(ctx context.Context, id string) (string, error) {
+	var buf bytes.Buffer
+	var w io.Writer = &buf
+
+	// When CSM_PLUGINS_LOG is set (used by the TUI plugin rollback action),
+	// mirror combined rollback+deploy logs into that file so the UI can show a
+	// live tail across both phases, reusing the same viewer as plugin updates.
+	if logPath := strings.TrimSpace(os.Getenv("CSM_PLUGINS_LOG")); logPath != "" {
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			defer func() {
+				_ = f.Close()
+			}()
+			if bufPtr, ok := w.(*bytes.Buffer); ok {
+				w = &teeWriter{buf: bufPtr, file: f}
+			} else {
+				w = io.MultiWriter(w, f)
+			}
+		}
+	}
+
+	log := func(format string, args ...any) {
+		fmt.Fprintf(w, format, args...)
+		if !strings.HasSuffix(format, "\n") {
+			fmt.Fprintln(w)
+		}
+	}
+
+	checkCtx := func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}
+
+	log("=== Rollback and Deploy Plugins ===")
+	log("")
+
+	if err := checkCtx(); err != nil {
+		return buf.String(), err
+	}
+
+	out, err := RollbackPlugins(id)
+	if out != "" {
+		log("%s", out)
+	}
+	if err != nil {
+		log("[ERROR] Plugin rollback failed: %v", err)
+		all := buf.String()
+		AppendLog("rollback-and-deploy-plugins.log", all)
+		return all, err
+	}
+
+	if err := checkCtx(); err != nil {
+		all := buf.String()
+		AppendLog("rollback-and-deploy-plugins.log", all)
+		return all, err
+	}
+
+	log("")
+	log("Now syncing rolled-back plugins to all servers...")
+	out2, err := DeployPluginsToServersWithContext(ctx)
+	if out2 != "" {
+		log("%s", out2)
+	}
+	all := buf.String()
+	if err != nil {
+		log("[ERROR] Deploying plugins to servers failed: %v", err)
+		AppendLog("rollback-and-deploy-plugins.log", all)
+		return all, err
+	}
+
+	AppendLog("rollback-and-deploy-plugins.log", all)
+	return all, nil
+}
+
 // updateSharedConfigsFromPluginBundle updates cs2-config with new default configs
 // from the plugin bundle (game_files/cfg). Only copies files that don't exist in
 // cs2-config, preserving user customizations.

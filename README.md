@@ -16,6 +16,14 @@
 
 ---
 
+## 🛠️ What's in this fork (beyond upstream)
+
+- ⏪ **Plugin rollback** — every `update-plugins` run snapshots the previously staged Metamod/CounterStrikeSharp/MatchZy addons before overwriting them. `csm rollback-plugins` (or the "Rollback plugins to last backup" TUI action under Updates) restores the last-known-good bundle and redeploys it to every server, and `csm list-plugin-backups` shows what's available. Useful when an upstream Metamod/CounterStrikeSharp release pair breaks compatibility right after a CS2 update.
+
+A fork of [sivert-io/cs2-server-manager](https://github.com/sivert-io/cs2-server-manager).
+
+---
+
 ## 🚀 Quick Start (global install, recommended)
 
 On a Linux server, you can **install `csm` globally** and launch the latest release with a single command:
@@ -124,6 +132,8 @@ sudo csm restart [server]       # Restart all servers (or specific server)
 # Updates
 sudo csm update-game            # Update CS2 game files
 sudo csm update-plugins         # Update plugins (download + deploy)
+sudo csm rollback-plugins [id]  # Restore the last (or given) plugin backup and deploy it
+csm list-plugin-backups         # List saved plugin snapshots available for rollback
 sudo csm monitor                # Run one iteration of the auto-update monitor
 
 # Setup & maintenance

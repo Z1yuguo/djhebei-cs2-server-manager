@@ -89,6 +89,48 @@ func runDeployPluginsGo() tea.Cmd {
 	}
 }
 
+// runRollbackPluginsGo restores the most recent pre-update plugin backup and
+// deploys it to every server - "run back to the last plugin versions that
+// worked" from the TUI.
+func runRollbackPluginsGo() tea.Cmd {
+	return func() tea.Msg {
+		// Wire a cancellable context so the user can press C to abort a long
+		// rollback/deploy run without quitting the TUI.
+		ctx, cancel := context.WithCancel(context.Background())
+		SetInstallCancel(cancel)
+		defer CancelInstall()
+
+		out, err := withPluginsLogTail(func() (string, error) {
+			return csm.RollbackAndDeployPluginsWithContext(ctx, "")
+		})
+		return commandFinishedMsg{
+			item: menuItem{
+				title: "Rollback plugins to last backup",
+				kind:  itemRollbackPluginsGo,
+			},
+			output: out,
+			err:    err,
+		}
+	}
+}
+
+// rollbackPluginsDescription renders the menu detail panel for the rollback
+// action, naming which backup would actually be restored (if any) so the
+// user isn't guessing before they press enter.
+func rollbackPluginsDescription() string {
+	backups, err := csm.ListPluginBackups()
+	if err != nil || len(backups) == 0 {
+		return "Restore the plugin versions running before the last update and deploy them to every server. " +
+			"No backups yet - one is taken automatically before each plugin update."
+	}
+	latest := backups[0]
+	if !latest.HasManifest {
+		return fmt.Sprintf("Will restore backup %s (plugin versions unknown) and deploy it to every server.", latest.ID)
+	}
+	return fmt.Sprintf("Will restore backup %s - Metamod %s, CounterStrikeSharp %s, MatchZy %s - and deploy it to every server.",
+		latest.ID, latest.Manifest.Metamod, latest.Manifest.CounterStrikeSharp, latest.Manifest.MatchZy)
+}
+
 // runInstallMonitorGo configures the cron-based auto-update monitor using
 // the Go implementation instead of shell scripts.
 func runInstallMonitorGo() tea.Cmd {

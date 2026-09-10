@@ -785,6 +785,45 @@ func main() {
 				}
 			}
 			return
+		case "list-plugin-backups":
+			backups, err := csm.ListPluginBackups()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "failed to list plugin backups: %v\n", err)
+				os.Exit(1)
+			}
+			if len(backups) == 0 {
+				fmt.Println("No plugin backups found yet - one is taken automatically before each plugin update.")
+				return
+			}
+			fmt.Println("Plugin backups (most recent first):")
+			for _, b := range backups {
+				label := "versions unknown"
+				if b.HasManifest {
+					label = fmt.Sprintf("Metamod %s, CounterStrikeSharp %s, MatchZy %s, captured %s",
+						b.Manifest.Metamod, b.Manifest.CounterStrikeSharp, b.Manifest.MatchZy,
+						b.Manifest.CapturedAt.Format("2006-01-02 15:04:05"))
+				}
+				fmt.Printf("  %s  %s\n", b.ID, label)
+			}
+			return
+		case "rollback-plugins":
+			// For CLI convenience, perform both the restore and deploy steps.
+			// Optionally pass a backup id (from list-plugin-backups) to restore
+			// something other than the most recent snapshot.
+			backupID := ""
+			if len(args) > 1 {
+				backupID = args[1]
+			}
+			out, err := csm.RollbackAndDeployPlugins(backupID)
+			csm.LogAction("cli", "rollback-plugins", out, err)
+			if out != "" {
+				fmt.Print(out)
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "plugin rollback failed: %v\n", err)
+				os.Exit(1)
+			}
+			return
 		case "monitor":
 			err := csm.RunAutoUpdateMonitor()
 			csm.LogAction("cli", "monitor", "", err)
@@ -932,6 +971,7 @@ func printUsage() {
 	fmt.Println("  debug                  Run a server in foreground debug mode")
 	fmt.Println("  extract-map-data       Extract map thumbnails from VPKs (PNG + WEBP, plus 1280px WEBP thumbnails)")
 	fmt.Println("  list-bans <server>     List banned IP addresses for a server")
+	fmt.Println("  list-plugin-backups    List saved plugin snapshots available for rollback")
 	fmt.Println()
 	fmt.Println("Start options:")
 	fmt.Println("  csm start [--alternate|--binary] [server]")
@@ -948,6 +988,7 @@ func printUsage() {
 	fmt.Println("  unban-all <server>     Clear all IPs banned for RCON attempts (use 0 for all servers)")
 	fmt.Println("  update-game            Update CS2 game files after a Valve update")
 	fmt.Println("  update-plugins         Update plugins and deploy to servers")
+	fmt.Println("  rollback-plugins [id]  Restore the last (or given) plugin backup and deploy to servers")
 	fmt.Println("  monitor                Run auto-update monitor loop")
 	fmt.Println("  install-monitor-cron   Install auto-update monitor cronjob")
 	fmt.Println("  remove-monitor-cron    Remove auto-update monitor cronjob")

@@ -51,6 +51,7 @@ const (
 	itemLogsViewport
 	itemUpdateGameGo
 	itemDeployPluginsGo
+	itemRollbackPluginsGo
 	itemInstallMonitorGo
 	itemStartAllGo
 	itemStopAllGo
@@ -404,6 +405,11 @@ func buildItemsForTab(t tab) []menuItem {
 				title:       "Update plugins on all servers",
 				description: "Sync plugins from game_files/ and overrides/ to every server instance.",
 				kind:        itemDeployPluginsGo,
+			},
+			{
+				title:       "Rollback plugins to last backup",
+				description: "Restore the plugin versions running before the last update and deploy them to every server.",
+				kind:        itemRollbackPluginsGo,
 			},
 		}
 	case tabServers:
@@ -1092,6 +1098,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.status = "Updating plugins on all servers (download + deploy)..."
 				m.lastOutput = ""
 				cmds = append(cmds, runDeployPluginsGo(), m.spin.Tick)
+			case itemRollbackPluginsGo:
+				m.running = true
+				m.status = "Rolling back plugins to last backup and deploying to all servers..."
+				m.lastOutput = ""
+				cmds = append(cmds, runRollbackPluginsGo(), m.spin.Tick)
 			case itemInstallMonitorGo:
 				m.running = true
 				m.status = "Installing auto-update monitor cronjob..."
@@ -1964,6 +1975,8 @@ func (m model) View() string {
 			desc = "Run SteamCMD to update the master CS2 install and sync updated game files to all servers."
 		case itemDeployPluginsGo:
 			desc = "Download the latest plugin bundle, then sync plugins/configs to all servers."
+		case itemRollbackPluginsGo:
+			desc = rollbackPluginsDescription()
 		case itemMatchzyDBViewport:
 			desc = "Verify and (if needed) repair the MatchZy MySQL database in a scrollable view."
 		case itemPublicIPGo:

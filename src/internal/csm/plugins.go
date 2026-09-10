@@ -8,11 +8,23 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 )
+
+// PluginBackupsDirName is the subdirectory under a PluginUpdater's RootDir
+// where snapshots of the addons tree are kept before each plugin update, so
+// a broken update can be rolled back to the versions that were running
+// before it.
+const PluginBackupsDirName = "plugin_backups"
+
+// MaxPluginBackups caps how many snapshots are retained under
+// PluginBackupsDirName; the oldest are pruned after each new backup.
+const MaxPluginBackups = 5
 
 // PluginUpdater describes where plugin assets live on disk.
 type PluginUpdater struct {
@@ -139,10 +151,18 @@ func UpdatePlugins() (string, error) {
 			return resultErr
 		}
 
+		// Snapshot whatever is currently staged before it gets wiped below, so
+		// "rollback to last working versions" has something to restore even if
+		// the update we're about to attempt turns out to be broken.
+		addonsDir := filepath.Join(up.GameDir, "csgo", "addons")
+		if err := up.backupCurrentPlugins(w, addonsDir); err != nil {
+			log("[WARN] Failed to snapshot current plugins before updating: %v", err)
+			log("[WARN] Rolling back past this update will not be possible if it fails.")
+		}
+
 		// Ensure a clean plugin baseline before downloading new bundles so that
 		// stale files from previous versions are not carried forward. The deploy
 		// step will mirror this clean tree into each server's addons directory.
-		addonsDir := filepath.Join(up.GameDir, "csgo", "addons")
 		if err := os.RemoveAll(addonsDir); err != nil && !os.IsNotExist(err) {
 			resultErr = fmt.Errorf("failed to clean existing addons directory %s: %w", addonsDir, err)
 			return resultErr
@@ -165,15 +185,18 @@ func UpdatePlugins() (string, error) {
 
 		var failed []string
 
-		if err := up.downloadMetamod(w); err != nil {
+		metamodVersion, err := up.downloadMetamod(w)
+		if err != nil {
 			log("[ERROR] Metamod:Source update failed: %v", err)
 			failed = append(failed, "Metamod:Source")
 		}
-		if err := up.downloadCounterStrikeSharp(w); err != nil {
+		cssVersion, err := up.downloadCounterStrikeSharp(w)
+		if err != nil {
 			log("[ERROR] CounterStrikeSharp update failed: %v", err)
 			failed = append(failed, "CounterStrikeSharp")
 		}
-		if err := up.downloadMatchZy(w); err != nil {
+		matchzyVersion, err := up.downloadMatchZy(w)
+		if err != nil {
 			log("[ERROR] MatchZy update failed: %v", err)
 			failed = append(failed, "MatchZy")
 		}
@@ -192,6 +215,16 @@ func UpdatePlugins() (string, error) {
 			log("  • CounterStrikeSharp → game_files/game/csgo/addons/counterstrikesharp/")
 			log("  • MatchZy            → game_files/game/csgo/addons/counterstrikesharp/plugins/MatchZy/")
 			log("  • User overrides     → Applied to game_files/ and cs2-config/")
+
+			manifest := pluginVersionManifest{
+				Metamod:            metamodVersion,
+				CounterStrikeSharp: cssVersion,
+				MatchZy:            matchzyVersion,
+				CapturedAt:         time.Now(),
+			}
+			if err := writeVersionManifest(up.versionManifestPath(), manifest); err != nil {
+				log("[WARN] Failed to record installed plugin versions for future rollback: %v", err)
+			}
 
 			result = buf.String()
 			return nil
@@ -215,18 +248,20 @@ func (up *PluginUpdater) httpClient() *http.Client {
 	return &http.Client{Timeout: TimeoutPluginDownload}
 }
 
-func (up *PluginUpdater) downloadMetamod(w io.Writer) error {
+// downloadMetamod fetches and extracts the latest Metamod:Source build,
+// returning its tag name (e.g. "2.0.0-git1466") for version tracking.
+func (up *PluginUpdater) downloadMetamod(w io.Writer) (string, error) {
 	const apiURL = "https://api.github.com/repos/alliedmodders/metamod-source/releases"
 
 	fmt.Fprintln(w, "[Metamod] Fetching latest Metamod:Source prerelease...")
 	var payload []metamodRelease
 	if err := up.fetchJSON(apiURL, &payload); err != nil {
-		return fmt.Errorf("failed to fetch Metamod releases from alliedmodders/metamod-source: %w", err)
+		return "", fmt.Errorf("failed to fetch Metamod releases from alliedmodders/metamod-source: %w", err)
 	}
 
 	release, ok := selectMetamodRelease(payload)
 	if !ok {
-		return fmt.Errorf("no Metamod releases found")
+		return "", fmt.Errorf("no Metamod releases found")
 	}
 	if !release.Prerelease {
 		fmt.Fprintln(w, "[Metamod] No prerelease found; falling back to latest stable release.")
@@ -234,7 +269,7 @@ func (up *PluginUpdater) downloadMetamod(w io.Writer) error {
 
 	assetName, downloadURL := selectMetamodLinuxAsset(release.Assets)
 	if downloadURL == "" {
-		return fmt.Errorf("no suitable Metamod linux x86_64 asset found in release %s", release.TagName)
+		return "", fmt.Errorf("no suitable Metamod linux x86_64 asset found in release %s", release.TagName)
 	}
 
 	fmt.Fprintf(w, "[Metamod] Target: Metamod:Source %s (%s)\n", release.TagName, assetName)
@@ -242,14 +277,14 @@ func (up *PluginUpdater) downloadMetamod(w io.Writer) error {
 
 	resp2, err := RetryHTTPGet(up.httpClient(), downloadURL, DefaultRetryConfig())
 	if err != nil {
-		return fmt.Errorf("failed to download Metamod archive from %s after retries: %w", downloadURL, err)
+		return "", fmt.Errorf("failed to download Metamod archive from %s after retries: %w", downloadURL, err)
 	}
 	defer resp2.Body.Close()
 
 	tmpPath := filepath.Join(up.TempDir, "metamod.tar.gz")
 	f, err := os.Create(tmpPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	pw := &downloadProgressWriter{
@@ -261,19 +296,22 @@ func (up *PluginUpdater) downloadMetamod(w io.Writer) error {
 	written, err := io.Copy(pw, resp2.Body)
 	if err != nil {
 		_ = f.Close()
-		return err
+		return "", err
 	}
 	if written == 0 {
 		_ = f.Close()
-		return fmt.Errorf("downloaded Metamod archive from %s is empty (asset: %s)", downloadURL, assetName)
+		return "", fmt.Errorf("downloaded Metamod archive from %s is empty (asset: %s)", downloadURL, assetName)
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return "", err
 	}
 
 	fmt.Fprintf(w, "[Metamod] Extracting to %s/csgo/...\n", up.GameDir)
 	// Use system tar for simplicity; dependencies are installed by InstallDependencies.
-	return runCmdLogged(w, "tar", "-xzf", tmpPath, "-C", filepath.Join(up.GameDir, "csgo"))
+	if err := runCmdLogged(w, "tar", "-xzf", tmpPath, "-C", filepath.Join(up.GameDir, "csgo")); err != nil {
+		return "", err
+	}
+	return release.TagName, nil
 }
 
 func selectMetamodRelease(releases []metamodRelease) (metamodRelease, bool) {
@@ -335,7 +373,9 @@ func selectMetamodLinuxAsset(assets []metamodReleaseAsset) (string, string) {
 	return fallback.name, fallback.url
 }
 
-func (up *PluginUpdater) downloadCounterStrikeSharp(w io.Writer) error {
+// downloadCounterStrikeSharp fetches and extracts the latest CounterStrikeSharp
+// release, returning its tag name (e.g. "v1.0.374") for version tracking.
+func (up *PluginUpdater) downloadCounterStrikeSharp(w io.Writer) (string, error) {
 	const apiURL = "https://api.github.com/repos/roflmuffin/CounterStrikeSharp/releases/latest"
 
 	fmt.Fprintln(w, "[CSS] Fetching latest CounterStrikeSharp release...")
@@ -348,7 +388,7 @@ func (up *PluginUpdater) downloadCounterStrikeSharp(w io.Writer) error {
 	}
 
 	if err := up.fetchJSON(apiURL, &payload); err != nil {
-		return err
+		return "", err
 	}
 
 	var downloadURL string
@@ -367,7 +407,7 @@ func (up *PluginUpdater) downloadCounterStrikeSharp(w io.Writer) error {
 		}
 	}
 	if downloadURL == "" {
-		return fmt.Errorf("no suitable CounterStrikeSharp linux asset found")
+		return "", fmt.Errorf("no suitable CounterStrikeSharp linux asset found")
 	}
 
 	fmt.Fprintf(w, "[CSS] Target: CounterStrikeSharp %s\n", payload.TagName)
@@ -375,14 +415,14 @@ func (up *PluginUpdater) downloadCounterStrikeSharp(w io.Writer) error {
 
 	resp, err := RetryHTTPGet(up.httpClient(), downloadURL, DefaultRetryConfig())
 	if err != nil {
-		return fmt.Errorf("failed to download CounterStrikeSharp archive from %s after retries: %w", downloadURL, err)
+		return "", fmt.Errorf("failed to download CounterStrikeSharp archive from %s after retries: %w", downloadURL, err)
 	}
 	defer resp.Body.Close()
 
 	tmpZip := filepath.Join(up.TempDir, "counterstrikesharp.zip")
 	f, err := os.Create(tmpZip)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	pw := &downloadProgressWriter{
@@ -393,17 +433,22 @@ func (up *PluginUpdater) downloadCounterStrikeSharp(w io.Writer) error {
 	}
 	if _, err := io.Copy(pw, resp.Body); err != nil {
 		_ = f.Close()
-		return err
+		return "", err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return "", err
 	}
 
 	fmt.Fprintf(w, "[CSS] Extracting to %s/csgo/...\n", up.GameDir)
-	return up.unzipTo(tmpZip, filepath.Join(up.GameDir, "csgo"))
+	if err := up.unzipTo(tmpZip, filepath.Join(up.GameDir, "csgo")); err != nil {
+		return "", err
+	}
+	return payload.TagName, nil
 }
 
-func (up *PluginUpdater) downloadMatchZy(w io.Writer) error {
+// downloadMatchZy fetches and extracts the latest MatchZy Enhanced release,
+// returning its tag name (e.g. "1.4.24") for version tracking.
+func (up *PluginUpdater) downloadMatchZy(w io.Writer) (string, error) {
 	fmt.Fprintln(w, "[MatchZy] Fetching latest MatchZy Enhanced release...")
 
 	type release struct {
@@ -417,7 +462,7 @@ func (up *PluginUpdater) downloadMatchZy(w io.Writer) error {
 
 	var rel release
 	if err := up.fetchJSON("https://api.github.com/repos/sivert-io/MatchZy-Enhanced/releases/latest", &rel); err != nil {
-		return fmt.Errorf("failed to fetch MatchZy Enhanced releases from sivert-io/MatchZy-Enhanced: %w", err)
+		return "", fmt.Errorf("failed to fetch MatchZy Enhanced releases from sivert-io/MatchZy-Enhanced: %w", err)
 	}
 
 	var downloadURL string
@@ -436,7 +481,7 @@ func (up *PluginUpdater) downloadMatchZy(w io.Writer) error {
 		}
 	}
 	if downloadURL == "" {
-		return fmt.Errorf("no suitable MatchZy asset found")
+		return "", fmt.Errorf("no suitable MatchZy asset found")
 	}
 
 	fmt.Fprintf(w, "[MatchZy] Target: MatchZy %s (Enhanced Fork)\n", rel.TagName)
@@ -444,14 +489,14 @@ func (up *PluginUpdater) downloadMatchZy(w io.Writer) error {
 
 	resp, err := RetryHTTPGet(up.httpClient(), downloadURL, DefaultRetryConfig())
 	if err != nil {
-		return fmt.Errorf("failed to download MatchZy archive from %s after retries: %w", downloadURL, err)
+		return "", fmt.Errorf("failed to download MatchZy archive from %s after retries: %w", downloadURL, err)
 	}
 	defer resp.Body.Close()
 
 	tmpZip := filepath.Join(up.TempDir, "matchzy.zip")
 	f, err := os.Create(tmpZip)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	pw := &downloadProgressWriter{
@@ -462,23 +507,23 @@ func (up *PluginUpdater) downloadMatchZy(w io.Writer) error {
 	}
 	if _, err := io.Copy(pw, resp.Body); err != nil {
 		_ = f.Close()
-		return err
+		return "", err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return "", err
 	}
 
 	extractDir := filepath.Join(up.TempDir, "matchzy_extract")
 	// Clean up extract directory if it exists from a previous failed attempt
 	if err := os.RemoveAll(extractDir); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to clean extract directory %s: %w", extractDir, err)
+		return "", fmt.Errorf("failed to clean extract directory %s: %w", extractDir, err)
 	}
 	// Ensure extract directory exists and is writable
 	if err := EnsureDirectoryExists(extractDir); err != nil {
-		return fmt.Errorf("failed to prepare extract directory: %w", err)
+		return "", fmt.Errorf("failed to prepare extract directory: %w", err)
 	}
 	if err := up.unzipTo(tmpZip, extractDir); err != nil {
-		return err
+		return "", err
 	}
 
 	// Try to find a root containing addons/counterstrikesharp.
@@ -518,29 +563,29 @@ func (up *PluginUpdater) downloadMatchZy(w io.Writer) error {
 
 	// Verify the source directory exists before rsync
 	if fi, err := os.Stat(matchzyRoot); err != nil || !fi.IsDir() {
-		return fmt.Errorf("MatchZy extract directory not found or invalid: %s (error: %v)", matchzyRoot, err)
+		return "", fmt.Errorf("MatchZy extract directory not found or invalid: %s (error: %v)", matchzyRoot, err)
 	}
 
 	// Ensure destination exists - use absolute paths to avoid rsync getcwd() errors
 	dstDir := filepath.Join(up.GameDir, "csgo")
 	dstDirAbs, err := filepath.Abs(dstDir)
 	if err != nil {
-		return fmt.Errorf("failed to resolve absolute path for destination: %w", err)
+		return "", fmt.Errorf("failed to resolve absolute path for destination: %w", err)
 	}
 
 	if err := EnsureDirectoryExists(dstDirAbs); err != nil {
-		return fmt.Errorf("failed to create destination directory %s: %w", dstDirAbs, err)
+		return "", fmt.Errorf("failed to create destination directory %s: %w", dstDirAbs, err)
 	}
 
 	// Verify destination exists and is a directory
 	if fi, err := os.Stat(dstDirAbs); err != nil || !fi.IsDir() {
-		return fmt.Errorf("destination directory does not exist or is not a directory: %s (error: %v)", dstDirAbs, err)
+		return "", fmt.Errorf("destination directory does not exist or is not a directory: %s (error: %v)", dstDirAbs, err)
 	}
 
 	// Use absolute paths for rsync to avoid getcwd() errors
 	matchzyRootAbs, err := filepath.Abs(matchzyRoot)
 	if err != nil {
-		return fmt.Errorf("failed to resolve absolute path for source: %w", err)
+		return "", fmt.Errorf("failed to resolve absolute path for source: %w", err)
 	}
 
 	fmt.Fprintf(w, "[MatchZy] Syncing from %s to %s...\n", matchzyRootAbs, dstDirAbs)
@@ -557,13 +602,13 @@ func (up *PluginUpdater) downloadMatchZy(w io.Writer) error {
 
 	// Change to /tmp (a safe, always-existing directory) before rsync
 	if err := os.Chdir(os.TempDir()); err != nil {
-		return fmt.Errorf("failed to change to temp directory: %w", err)
+		return "", fmt.Errorf("failed to change to temp directory: %w", err)
 	}
 
 	if err := runCmdLogged(w, "rsync", "-a", matchzyRootAbs+string(os.PathSeparator), dstDirAbs+string(os.PathSeparator)); err != nil {
-		return fmt.Errorf("rsync failed: %w (source: %s, dest: %s, root: %s)", err, matchzyRootAbs, dstDirAbs, up.RootDir)
+		return "", fmt.Errorf("rsync failed: %w (source: %s, dest: %s, root: %s)", err, matchzyRootAbs, dstDirAbs, up.RootDir)
 	}
-	return nil
+	return rel.TagName, nil
 }
 
 func (up *PluginUpdater) applyOverrides(w io.Writer) {
@@ -573,6 +618,327 @@ func (up *PluginUpdater) applyOverrides(w io.Writer) {
 	}
 	fmt.Fprintln(w, "[Overrides] Applying custom config overrides from overrides/game/ ...")
 	_ = runCmdLogged(w, "rsync", "-a", src+string(os.PathSeparator), filepath.Join(up.GameDir, "csgo")+string(os.PathSeparator))
+}
+
+// --- Plugin version tracking and rollback ---
+
+// pluginVersionManifest records which plugin versions are staged in
+// game_files/ at a point in time, so a later rollback can tell the user (and
+// itself) what it is restoring.
+type pluginVersionManifest struct {
+	Metamod            string    `json:"metamod_version"`
+	CounterStrikeSharp string    `json:"counterstrikesharp_version"`
+	MatchZy            string    `json:"matchzy_version"`
+	CapturedAt         time.Time `json:"captured_at"`
+}
+
+// versionManifestPath is where CSM remembers which plugin versions are
+// currently staged in game_files/. It lives outside game_files/ entirely so
+// it's never touched by tar/zip extraction, rsync --delete, or overrides.
+func (up *PluginUpdater) versionManifestPath() string {
+	return filepath.Join(up.RootDir, "current-plugin-versions.json")
+}
+
+// pluginBackupsDir is where timestamped snapshots of the addons tree are
+// kept, one taken right before each plugin update.
+func (up *PluginUpdater) pluginBackupsDir() string {
+	return filepath.Join(up.RootDir, PluginBackupsDirName)
+}
+
+func readVersionManifest(path string) (pluginVersionManifest, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return pluginVersionManifest{}, false
+	}
+	var m pluginVersionManifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return pluginVersionManifest{}, false
+	}
+	return m, true
+}
+
+func writeVersionManifest(path string, m pluginVersionManifest) error {
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// backupCurrentPlugins snapshots the current addons tree (if any) into a
+// timestamped directory under plugin_backups/ before it gets wiped by a new
+// plugin update, pairing it with whatever version manifest was recorded for
+// it. This is what makes "roll back to last working plugin versions"
+// possible: the snapshot represents exactly what was running immediately
+// before the update that follows.
+func (up *PluginUpdater) backupCurrentPlugins(w io.Writer, addonsDir string) error {
+	fi, err := os.Stat(addonsDir)
+	if err != nil || !fi.IsDir() {
+		return nil // nothing staged yet (first-ever install)
+	}
+	entries, err := os.ReadDir(addonsDir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+
+	backupsRoot := up.pluginBackupsDir()
+	if err := os.MkdirAll(backupsRoot, 0o755); err != nil {
+		return fmt.Errorf("failed to create plugin backups directory %s: %w", backupsRoot, err)
+	}
+
+	backupDir := filepath.Join(backupsRoot, time.Now().Format("20060102-150405"))
+	if err := os.RemoveAll(backupDir); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(w, "[Backup] Snapshotting current plugins to %s before updating...\n", backupDir)
+	if err := exec.Command("cp", "-a", addonsDir, filepath.Join(backupDir, "addons")).Run(); err != nil {
+		return fmt.Errorf("failed to copy %s to backup: %w", addonsDir, err)
+	}
+
+	if manifest, ok := readVersionManifest(up.versionManifestPath()); ok {
+		if err := writeVersionManifest(filepath.Join(backupDir, "manifest.json"), manifest); err != nil {
+			fmt.Fprintf(w, "[Backup] [WARN] Failed to write manifest for backup: %v\n", err)
+		}
+	} else {
+		fmt.Fprintln(w, "[Backup] [i] No version manifest found for the plugins being replaced; backup will be unlabeled.")
+	}
+
+	up.pruneOldPluginBackups(w)
+	return nil
+}
+
+// pruneOldPluginBackups keeps only the MaxPluginBackups most recent snapshots
+// under plugin_backups/, deleting older ones. Backup directory names are
+// sortable timestamps (20060102-150405), so lexical order matches
+// chronological order.
+func (up *PluginUpdater) pruneOldPluginBackups(w io.Writer) {
+	backupsRoot := up.pluginBackupsDir()
+	entries, err := os.ReadDir(backupsRoot)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for len(names) > MaxPluginBackups {
+		oldest := names[0]
+		names = names[1:]
+		if err := os.RemoveAll(filepath.Join(backupsRoot, oldest)); err != nil {
+			fmt.Fprintf(w, "[Backup] [WARN] Failed to prune old backup %s: %v\n", oldest, err)
+		}
+	}
+}
+
+// PluginBackup describes one snapshot under plugin_backups/.
+type PluginBackup struct {
+	ID          string // directory name / rollback id, e.g. "20260910-103337"
+	Path        string
+	Manifest    pluginVersionManifest
+	HasManifest bool
+}
+
+// ListPluginBackups returns all available plugin snapshots, most recent
+// first, so the TUI/CLI can show what a rollback would restore.
+func ListPluginBackups() ([]PluginBackup, error) {
+	return listPluginBackupsIn(NewPluginUpdater())
+}
+
+// ListPluginBackupsIn is ListPluginBackups against an explicit PluginUpdater,
+// exported for tests that need an isolated RootDir instead of the process's
+// real one.
+func ListPluginBackupsIn(up *PluginUpdater) ([]PluginBackup, error) {
+	return listPluginBackupsIn(up)
+}
+
+func listPluginBackupsIn(up *PluginUpdater) ([]PluginBackup, error) {
+	backupsRoot := up.pluginBackupsDir()
+	entries, err := os.ReadDir(backupsRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var backups []PluginBackup
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(backupsRoot, e.Name())
+		if fi, err := os.Stat(filepath.Join(dir, "addons")); err != nil || !fi.IsDir() {
+			continue
+		}
+		manifest, hasManifest := readVersionManifest(filepath.Join(dir, "manifest.json"))
+		backups = append(backups, PluginBackup{
+			ID:          e.Name(),
+			Path:        dir,
+			Manifest:    manifest,
+			HasManifest: hasManifest,
+		})
+	}
+
+	sort.Slice(backups, func(i, j int) bool { return backups[i].ID > backups[j].ID })
+	return backups, nil
+}
+
+// describeManifest renders a manifest as a short human-readable string for
+// logs, falling back to "unknown" for any version that wasn't recorded.
+func describeManifest(m pluginVersionManifest, hasManifest bool) string {
+	if !hasManifest {
+		return "versions unknown (taken before version tracking was added)"
+	}
+	orUnknown := func(v string) string {
+		if v == "" {
+			return "unknown"
+		}
+		return v
+	}
+	return fmt.Sprintf("Metamod %s, CounterStrikeSharp %s, MatchZy %s, captured %s",
+		orUnknown(m.Metamod), orUnknown(m.CounterStrikeSharp), orUnknown(m.MatchZy),
+		m.CapturedAt.Format(time.RFC1123))
+}
+
+// RollbackPlugins restores a previously backed-up addons snapshot into
+// game_files/, so that a subsequent deploy pushes it out to every server.
+// Pass an empty id (or "latest") to restore the most recent backup - i.e.
+// the plugin versions that were running immediately before the last plugin
+// update. This only restages game_files/; call DeployPluginsToServers (or
+// RollbackAndDeployPluginsWithContext) afterwards to actually push it to
+// servers and restart them.
+//
+// This function is protected by the same mutex as UpdatePlugins to prevent a
+// concurrent update and rollback from racing on game_files/.
+func RollbackPlugins(id string) (string, error) {
+	var result string
+	var resultErr error
+
+	lockErr := withPluginUpdateLock(func() error {
+		result, resultErr = rollbackPluginsIn(NewPluginUpdater(), id)
+		return resultErr
+	})
+	if lockErr != nil {
+		return result, lockErr
+	}
+	return result, resultErr
+}
+
+// rollbackPluginsIn is RollbackPlugins against an explicit PluginUpdater, run
+// while the caller already holds pluginUpdateMutex. Split out so tests can
+// exercise the restore logic against an isolated RootDir without going
+// through NewPluginUpdater's real-system TmuxManager lookup.
+func rollbackPluginsIn(up *PluginUpdater, id string) (string, error) {
+	var buf bytes.Buffer
+	var w io.Writer = &buf
+
+	// Mirror logs into CSM_PLUGINS_LOG, same convention as UpdatePlugins,
+	// so the TUI's existing plugin-log tail viewer works unchanged.
+	if logPath := strings.TrimSpace(os.Getenv("CSM_PLUGINS_LOG")); logPath != "" {
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			defer func() {
+				if err := f.Close(); err != nil {
+					fmt.Fprintf(os.Stderr, "CSM_PLUGINS_LOG close failed: %v\n", err)
+				}
+			}()
+			if bufPtr, ok := w.(*bytes.Buffer); ok {
+				w = &teeWriter{buf: bufPtr, file: f}
+			} else {
+				w = io.MultiWriter(w, f)
+			}
+		}
+	}
+
+	log := func(format string, args ...any) {
+		fmt.Fprintf(w, format, args...)
+		if !strings.HasSuffix(format, "\n") {
+			fmt.Fprintln(w)
+		}
+	}
+
+	log("=== Rollback Plugins ===")
+	log("")
+
+	backups, err := listPluginBackupsIn(up)
+	if err != nil {
+		err = fmt.Errorf("failed to list plugin backups: %w", err)
+		log("[ERROR] %v", err)
+		return buf.String(), err
+	}
+	if len(backups) == 0 {
+		err = fmt.Errorf("no plugin backups found under %s - a backup is taken automatically before each plugin update, so this only becomes available after at least one prior update", up.pluginBackupsDir())
+		log("[ERROR] %v", err)
+		return buf.String(), err
+	}
+
+	chosen := backups[0]
+	if id != "" && !strings.EqualFold(id, "latest") {
+		found := false
+		for _, b := range backups {
+			if b.ID == id {
+				chosen = b
+				found = true
+				break
+			}
+		}
+		if !found {
+			err = fmt.Errorf("no plugin backup found with id %q", id)
+			log("[ERROR] %v", err)
+			return buf.String(), err
+		}
+	}
+
+	log("Restoring plugin backup %s (%s)", chosen.ID, describeManifest(chosen.Manifest, chosen.HasManifest))
+	log("")
+
+	if err := CheckDiskSpaceForPluginUpdate(up.GameDir); err != nil {
+		err = fmt.Errorf("insufficient disk space for plugin rollback: %w", err)
+		log("[ERROR] %v", err)
+		return buf.String(), err
+	}
+
+	addonsDir := filepath.Join(up.GameDir, "csgo", "addons")
+	if err := os.RemoveAll(addonsDir); err != nil && !os.IsNotExist(err) {
+		err = fmt.Errorf("failed to clean existing addons directory %s: %w", addonsDir, err)
+		log("[ERROR] %v", err)
+		return buf.String(), err
+	}
+	if err := os.MkdirAll(filepath.Dir(addonsDir), 0o755); err != nil {
+		log("[ERROR] %v", err)
+		return buf.String(), err
+	}
+
+	if err := exec.Command("cp", "-a", filepath.Join(chosen.Path, "addons"), addonsDir).Run(); err != nil {
+		err = fmt.Errorf("failed to restore backup %s: %w", chosen.ID, err)
+		log("[ERROR] %v", err)
+		return buf.String(), err
+	}
+
+	if chosen.HasManifest {
+		if err := writeVersionManifest(up.versionManifestPath(), chosen.Manifest); err != nil {
+			log("[WARN] Failed to record restored plugin versions: %v", err)
+		}
+	} else {
+		_ = os.Remove(up.versionManifestPath())
+	}
+
+	// Re-apply user overrides on top of the restored snapshot, in case they
+	// were updated since that snapshot was taken.
+	up.applyOverrides(w)
+
+	log("[✓] Restored plugin backup %s into game_files/.", chosen.ID)
+	log("Run the plugin deploy step to push this to all servers and restart them.")
+	return buf.String(), nil
 }
 
 // downloadProgressWriter wraps a destination writer so that as bytes are
