@@ -3,12 +3,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattn/go-isatty"
@@ -786,11 +788,52 @@ func main() {
 			}
 			return
 		case "list-plugin-backups":
+			jsonOut := false
+			for _, a := range args[1:] {
+				if a == "--json" {
+					jsonOut = true
+				}
+			}
+
 			backups, err := csm.ListPluginBackups()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "failed to list plugin backups: %v\n", err)
+				if jsonOut {
+					fmt.Fprintf(os.Stderr, "{\"error\":%q}\n", err.Error())
+				} else {
+					fmt.Fprintf(os.Stderr, "failed to list plugin backups: %v\n", err)
+				}
 				os.Exit(1)
 			}
+
+			if jsonOut {
+				type backupJSON struct {
+					ID                 string `json:"id"`
+					HasManifest        bool   `json:"hasManifest"`
+					Metamod            string `json:"metamod,omitempty"`
+					CounterStrikeSharp string `json:"counterstrikesharp,omitempty"`
+					MatchZy            string `json:"matchzy,omitempty"`
+					CapturedAt         string `json:"capturedAt,omitempty"`
+				}
+				out := make([]backupJSON, 0, len(backups))
+				for _, b := range backups {
+					entry := backupJSON{ID: b.ID, HasManifest: b.HasManifest}
+					if b.HasManifest {
+						entry.Metamod = b.Manifest.Metamod
+						entry.CounterStrikeSharp = b.Manifest.CounterStrikeSharp
+						entry.MatchZy = b.Manifest.MatchZy
+						entry.CapturedAt = b.Manifest.CapturedAt.UTC().Format(time.RFC3339)
+					}
+					out = append(out, entry)
+				}
+				data, err := json.MarshalIndent(out, "", "  ")
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "{\"error\":%q}\n", err.Error())
+					os.Exit(1)
+				}
+				fmt.Println(string(data))
+				return
+			}
+
 			if len(backups) == 0 {
 				fmt.Println("No plugin backups found yet - one is taken automatically before each plugin update.")
 				return

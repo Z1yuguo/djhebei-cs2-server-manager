@@ -134,6 +134,7 @@ sudo csm update-game            # Update CS2 game files
 sudo csm update-plugins         # Update plugins (download + deploy)
 sudo csm rollback-plugins [id]  # Restore the last (or given) plugin backup and deploy it
 csm list-plugin-backups         # List saved plugin snapshots available for rollback
+csm list-plugin-backups --json  # Same, as machine-readable JSON (for scripting/dashboards)
 sudo csm monitor                # Run one iteration of the auto-update monitor
 
 # Setup & maintenance
