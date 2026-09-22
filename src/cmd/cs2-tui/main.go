@@ -867,6 +867,87 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "weaponpaints":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "usage: csm weaponpaints <enable|disable|status|setup-db> [server]")
+				os.Exit(1)
+			}
+			switch args[1] {
+			case "enable", "disable":
+				if len(args) < 3 {
+					fmt.Fprintf(os.Stderr, "usage: csm weaponpaints %s <server>\n", args[1])
+					os.Exit(1)
+				}
+				server, convErr := strconv.Atoi(args[2])
+				if convErr != nil {
+					fmt.Fprintf(os.Stderr, "invalid server number %q: %v\n", args[2], convErr)
+					os.Exit(1)
+				}
+				var out string
+				var err error
+				if args[1] == "enable" {
+					out, err = csm.WeaponPaintsEnable(server)
+				} else {
+					out, err = csm.WeaponPaintsDisable(server)
+				}
+				csm.LogAction("cli", "weaponpaints-"+args[1], out, err)
+				if out != "" {
+					fmt.Print(out)
+				}
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "weaponpaints %s failed: %v\n", args[1], err)
+					os.Exit(1)
+				}
+				return
+			case "status":
+				jsonOut := false
+				for _, a := range args[2:] {
+					if a == "--json" {
+						jsonOut = true
+					}
+				}
+				states, err := csm.WeaponPaintsStatus()
+				if err != nil {
+					if jsonOut {
+						fmt.Fprintf(os.Stderr, "{\"error\":%q}\n", err.Error())
+					} else {
+						fmt.Fprintf(os.Stderr, "failed to get weaponpaints status: %v\n", err)
+					}
+					os.Exit(1)
+				}
+				if jsonOut {
+					data, jsonErr := json.MarshalIndent(states, "", "  ")
+					if jsonErr != nil {
+						fmt.Fprintf(os.Stderr, "{\"error\":%q}\n", jsonErr.Error())
+						os.Exit(1)
+					}
+					fmt.Println(string(data))
+					return
+				}
+				for _, s := range states {
+					state := "disabled"
+					if s.Enabled {
+						state = "enabled"
+					}
+					fmt.Printf("server-%d: WeaponPaints %s\n", s.Server, state)
+				}
+				return
+			case "setup-db":
+				out, err := csm.SetupWeaponPaintsDB()
+				csm.LogAction("cli", "weaponpaints-setup-db", out, err)
+				if out != "" {
+					fmt.Print(out)
+				}
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "weaponpaints setup-db failed: %v\n", err)
+					os.Exit(1)
+				}
+				return
+			default:
+				fmt.Fprintf(os.Stderr, "unknown weaponpaints subcommand %q (expected enable|disable|status|setup-db)\n", args[1])
+				os.Exit(1)
+			}
+			return
 		case "monitor":
 			err := csm.RunAutoUpdateMonitor()
 			csm.LogAction("cli", "monitor", "", err)
@@ -1015,6 +1096,10 @@ func printUsage() {
 	fmt.Println("  extract-map-data       Extract map thumbnails from VPKs (PNG + WEBP, plus 1280px WEBP thumbnails)")
 	fmt.Println("  list-bans <server>     List banned IP addresses for a server")
 	fmt.Println("  list-plugin-backups    List saved plugin snapshots available for rollback")
+	fmt.Println("  weaponpaints enable|disable <server>")
+	fmt.Println("                         Turn WeaponPaints skin testing on/off for one server (restarts it)")
+	fmt.Println("  weaponpaints status    Show WeaponPaints on/off state per server (--json for machine-readable)")
+	fmt.Println("  weaponpaints setup-db  One-time: provision the WeaponPaints database (reuses the MatchZy MySQL container)")
 	fmt.Println()
 	fmt.Println("Start options:")
 	fmt.Println("  csm start [--alternate|--binary] [server]")

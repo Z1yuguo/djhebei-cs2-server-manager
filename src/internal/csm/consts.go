@@ -45,6 +45,14 @@ const (
 	// Docker-managed MatchZy database unless overridden via environment.
 	DefaultMatchzyRootPassword = "MatchZyRoot!2025"
 
+	// DefaultWeaponPaintsDBName / User / Password are the defaults used when
+	// provisioning the WeaponPaints database, which lives as a second
+	// database inside the same MatchZy MySQL container (see
+	// weaponpaints.go: SetupWeaponPaintsDB) rather than its own container.
+	DefaultWeaponPaintsDBName     = "weaponpaints"
+	DefaultWeaponPaintsDBUser     = "weaponpaints"
+	DefaultWeaponPaintsDBPassword = "weaponpaints"
+
 	// DefaultRootDir is the default on-disk root where CSM stores its state
 	// (overrides, game_files, logs, etc.) when CSM_ROOT is not explicitly set.
 	// This is created on demand during installs and updates.

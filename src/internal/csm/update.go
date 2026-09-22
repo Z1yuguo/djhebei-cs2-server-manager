@@ -429,6 +429,19 @@ func deployPluginsToServersWithContextLocked(ctx context.Context) (string, error
 		if err := configureMetamodGo(&buf, mgr.CS2User, i, enableMetamod); err != nil {
 			log("  [!] Configure Metamod for server-%d failed after plugin deploy: %v", i, err)
 		}
+
+		// The addons rsync above always lands WeaponPaints (and its deps) in
+		// their enabled-name folders, since that's how they're staged in
+		// game_files/. Re-apply this server's persisted on/off preference
+		// (weaponpaints.enabled marker, set via `csm weaponpaints
+		// enable/disable`) so a routine plugin update never silently
+		// re-enables skins on a server that was explicitly turned off - the
+		// same problem Metamod's re-apply above solves.
+		if _, err := os.Stat(weaponPaintsMarkerFile(mgr.CS2User, i)); err != nil {
+			if err := applyWeaponPaintsFolderState(func(format string, args ...any) { log(format, args...) }, filepath.Join(dstAddons, "counterstrikesharp", "plugins"), false); err != nil {
+				log("  [!] Failed to re-apply WeaponPaints disabled state for server-%d: %v", i, err)
+			}
+		}
 	}
 
 	if err := checkCtx(); err != nil {

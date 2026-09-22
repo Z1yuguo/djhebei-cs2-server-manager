@@ -105,8 +105,8 @@ func CheckDiskSpaceForPluginUpdate(gameDir string) error {
 }
 
 // UpdatePlugins downloads and stages the latest Metamod:Source,
-// CounterStrikeSharp and MatchZy (enhanced if available) plugins into
-// game_files/, then applies overrides.
+// CounterStrikeSharp, MatchZy (enhanced if available) and WeaponPaints (plus
+// its required libraries) plugins into game_files/, then applies overrides.
 // This function is protected by a mutex to prevent concurrent updates.
 func UpdatePlugins() (string, error) {
 	var result string
@@ -201,6 +201,35 @@ func UpdatePlugins() (string, error) {
 			failed = append(failed, "MatchZy")
 		}
 
+		// WeaponPaints and its 3 required libraries are optional/best-effort:
+		// they're for testing skins, not for hosting matches, so a failure here
+		// (e.g. upstream renamed an asset) should warn rather than block the
+		// Metamod/CSS/MatchZy update those failures already gate above.
+		var optionalFailed []string
+		weaponPaintsVersion, err := up.downloadWeaponPaints(w)
+		if err != nil {
+			log("[WARN] WeaponPaints update failed (non-fatal): %v", err)
+			optionalFailed = append(optionalFailed, "WeaponPaints")
+		}
+		anyBaseLibVersion, err := up.downloadZipPlugin(w, "[AnyBaseLib]", "NickFox007/AnyBaseLibCS2", "AnyBaseLib")
+		if err != nil {
+			log("[WARN] AnyBaseLib update failed (non-fatal): %v", err)
+			optionalFailed = append(optionalFailed, "AnyBaseLib")
+		}
+		playerSettingsVersion, err := up.downloadZipPlugin(w, "[PlayerSettings]", "NickFox007/PlayerSettingsCS2", "PlayerSettings")
+		if err != nil {
+			log("[WARN] PlayerSettings update failed (non-fatal): %v", err)
+			optionalFailed = append(optionalFailed, "PlayerSettings")
+		}
+		menuManagerVersion, err := up.downloadZipPlugin(w, "[MenuManager]", "NickFox007/MenuManagerCS2", "MenuManager")
+		if err != nil {
+			log("[WARN] MenuManager update failed (non-fatal): %v", err)
+			optionalFailed = append(optionalFailed, "MenuManager")
+		}
+		if len(optionalFailed) == 0 {
+			up.copyWeaponPaintsGamedata(w)
+		}
+
 		if len(failed) == 0 {
 			// Apply overrides to game_files/ for consistency (staging area)
 			up.applyOverrides(w)
@@ -214,12 +243,21 @@ func UpdatePlugins() (string, error) {
 			log("  • Metamod:Source     → game_files/game/csgo/addons/metamod/")
 			log("  • CounterStrikeSharp → game_files/game/csgo/addons/counterstrikesharp/")
 			log("  • MatchZy            → game_files/game/csgo/addons/counterstrikesharp/plugins/MatchZy/")
+			if len(optionalFailed) == 0 {
+				log("  • WeaponPaints       → game_files/game/csgo/addons/counterstrikesharp/plugins/WeaponPaints/ (+ AnyBaseLib, PlayerSettings, MenuManager)")
+			} else {
+				log("  • WeaponPaints       → [!] partially failed: %s (see warnings above)", strings.Join(optionalFailed, ", "))
+			}
 			log("  • User overrides     → Applied to game_files/ and cs2-config/")
 
 			manifest := pluginVersionManifest{
 				Metamod:            metamodVersion,
 				CounterStrikeSharp: cssVersion,
 				MatchZy:            matchzyVersion,
+				WeaponPaints:       weaponPaintsVersion,
+				AnyBaseLib:         anyBaseLibVersion,
+				PlayerSettings:     playerSettingsVersion,
+				MenuManager:        menuManagerVersion,
 				CapturedAt:         time.Now(),
 			}
 			if err := writeVersionManifest(up.versionManifestPath(), manifest); err != nil {
@@ -446,6 +484,123 @@ func (up *PluginUpdater) downloadCounterStrikeSharp(w io.Writer) (string, error)
 	return payload.TagName, nil
 }
 
+// downloadWeaponPaints fetches and extracts the latest WeaponPaints release
+// (Nereziel/cs2-WeaponPaints), returning its tag name for version tracking.
+// WeaponPaints' own zip is a simple "addons/counterstrikesharp/..." root like
+// CounterStrikeSharp's, so this just wraps downloadZipPlugin with the right
+// repo/asset — kept as its own named method (rather than only being called
+// generically) since callers reference it directly.
+func (up *PluginUpdater) downloadWeaponPaints(w io.Writer) (string, error) {
+	return up.downloadZipPlugin(w, "[WeaponPaints]", "Nereziel/cs2-WeaponPaints", "WeaponPaints")
+}
+
+// downloadZipPlugin fetches the latest GitHub release of a simple CS2/CSS
+// plugin whose release asset is a single zip with "addons/counterstrikesharp/..."
+// at its root (same shape as CounterStrikeSharp's own release, unlike
+// MatchZy's versioned-subdirectory zip), and extracts it into the staged
+// game_files/csgo/ tree. assetSubstr is matched case-insensitively against
+// release asset names to pick the right one when a release has extras (e.g.
+// source zips, changelogs).
+func (up *PluginUpdater) downloadZipPlugin(w io.Writer, label, repo, assetSubstr string) (string, error) {
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+
+	fmt.Fprintf(w, "%s Fetching latest release from %s...\n", label, repo)
+	var payload struct {
+		TagName string `json:"tag_name"`
+		Assets  []struct {
+			Name string `json:"name"`
+			URL  string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := up.fetchJSON(apiURL, &payload); err != nil {
+		return "", fmt.Errorf("failed to fetch releases from %s: %w", repo, err)
+	}
+
+	var assetName, downloadURL string
+	for _, a := range payload.Assets {
+		if strings.Contains(strings.ToLower(a.Name), strings.ToLower(assetSubstr)) && strings.HasSuffix(strings.ToLower(a.Name), ".zip") {
+			assetName, downloadURL = a.Name, a.URL
+			break
+		}
+	}
+	if downloadURL == "" {
+		// Fall back to the only zip asset, if there's exactly one.
+		for _, a := range payload.Assets {
+			if strings.HasSuffix(strings.ToLower(a.Name), ".zip") {
+				if downloadURL != "" {
+					downloadURL = "" // more than one candidate; give up rather than guess
+					break
+				}
+				assetName, downloadURL = a.Name, a.URL
+			}
+		}
+	}
+	if downloadURL == "" {
+		return "", fmt.Errorf("no suitable zip asset found in %s release %s", repo, payload.TagName)
+	}
+
+	fmt.Fprintf(w, "%s Target: %s (%s)\n", label, payload.TagName, assetName)
+	fmt.Fprintf(w, "%s Downloading...\n", label)
+
+	resp, err := RetryHTTPGet(up.httpClient(), downloadURL, DefaultRetryConfig())
+	if err != nil {
+		return "", fmt.Errorf("failed to download %s archive from %s after retries: %w", repo, downloadURL, err)
+	}
+	defer resp.Body.Close()
+
+	tmpZip := filepath.Join(up.TempDir, strings.ToLower(assetSubstr)+".zip")
+	f, err := os.Create(tmpZip)
+	if err != nil {
+		return "", err
+	}
+
+	pw := &downloadProgressWriter{
+		dest:     f,
+		progress: w,
+		label:    label,
+		total:    resp.ContentLength,
+	}
+	if _, err := io.Copy(pw, resp.Body); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+
+	fmt.Fprintf(w, "%s Extracting to %s/csgo/...\n", label, up.GameDir)
+	if err := up.unzipTo(tmpZip, filepath.Join(up.GameDir, "csgo")); err != nil {
+		return "", err
+	}
+	return payload.TagName, nil
+}
+
+// copyWeaponPaintsGamedata copies WeaponPaints' bundled gamedata file from
+// its plugin folder into CounterStrikeSharp's gamedata/ directory, per
+// upstream's install instructions (CSS only auto-loads gamedata files placed
+// directly under gamedata/, not from inside a plugin's own folder). Best
+// effort: logs a warning rather than failing the whole update if the file
+// isn't where expected (e.g. upstream restructures the zip).
+func (up *PluginUpdater) copyWeaponPaintsGamedata(w io.Writer) {
+	src := filepath.Join(up.GameDir, "csgo", "addons", "counterstrikesharp", "plugins", "WeaponPaints", "weaponpaints.json")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		fmt.Fprintf(w, "[WeaponPaints] [WARN] Could not find bundled gamedata at %s (skipping copy): %v\n", src, err)
+		return
+	}
+	dstDir := filepath.Join(up.GameDir, "csgo", "addons", "counterstrikesharp", "gamedata")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		fmt.Fprintf(w, "[WeaponPaints] [WARN] Failed to create gamedata dir %s: %v\n", dstDir, err)
+		return
+	}
+	dst := filepath.Join(dstDir, "weaponpaints.json")
+	if err := os.WriteFile(dst, data, 0o644); err != nil {
+		fmt.Fprintf(w, "[WeaponPaints] [WARN] Failed to write %s: %v\n", dst, err)
+		return
+	}
+	fmt.Fprintf(w, "[WeaponPaints] Copied gamedata to %s\n", dst)
+}
+
 // downloadMatchZy fetches and extracts the latest MatchZy Enhanced release,
 // returning its tag name (e.g. "1.4.24") for version tracking.
 func (up *PluginUpdater) downloadMatchZy(w io.Writer) (string, error) {
@@ -629,7 +784,14 @@ type pluginVersionManifest struct {
 	Metamod            string    `json:"metamod_version"`
 	CounterStrikeSharp string    `json:"counterstrikesharp_version"`
 	MatchZy            string    `json:"matchzy_version"`
-	CapturedAt         time.Time `json:"captured_at"`
+	// WeaponPaints and its 3 required libraries are optional (skin testing,
+	// not needed to host matches), so these may be empty even when the rest
+	// of the manifest reflects a successful update.
+	WeaponPaints   string    `json:"weaponpaints_version,omitempty"`
+	AnyBaseLib     string    `json:"anybaselib_version,omitempty"`
+	PlayerSettings string    `json:"playersettings_version,omitempty"`
+	MenuManager    string    `json:"menumanager_version,omitempty"`
+	CapturedAt     time.Time `json:"captured_at"`
 }
 
 // versionManifestPath is where CSM remembers which plugin versions are
@@ -805,8 +967,8 @@ func describeManifest(m pluginVersionManifest, hasManifest bool) string {
 		}
 		return v
 	}
-	return fmt.Sprintf("Metamod %s, CounterStrikeSharp %s, MatchZy %s, captured %s",
-		orUnknown(m.Metamod), orUnknown(m.CounterStrikeSharp), orUnknown(m.MatchZy),
+	return fmt.Sprintf("Metamod %s, CounterStrikeSharp %s, MatchZy %s, WeaponPaints %s, captured %s",
+		orUnknown(m.Metamod), orUnknown(m.CounterStrikeSharp), orUnknown(m.MatchZy), orUnknown(m.WeaponPaints),
 		m.CapturedAt.Format(time.RFC1123))
 }
 
