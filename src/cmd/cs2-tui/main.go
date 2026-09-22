@@ -867,6 +867,61 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "plugins":
+			if len(args) < 2 || args[1] != "status" {
+				fmt.Fprintln(os.Stderr, "usage: csm plugins status <server> [--json]")
+				os.Exit(1)
+			}
+			if len(args) < 3 {
+				fmt.Fprintln(os.Stderr, "usage: csm plugins status <server> [--json]")
+				os.Exit(1)
+			}
+			server, convErr := strconv.Atoi(args[2])
+			if convErr != nil {
+				fmt.Fprintf(os.Stderr, "invalid server number %q: %v\n", args[2], convErr)
+				os.Exit(1)
+			}
+			jsonOut := false
+			for _, a := range args[3:] {
+				if a == "--json" {
+					jsonOut = true
+				}
+			}
+			status, err := csm.PluginsStatus(server)
+			if err != nil {
+				if jsonOut {
+					fmt.Fprintf(os.Stderr, "{\"error\":%q}\n", err.Error())
+				} else {
+					fmt.Fprintf(os.Stderr, "failed to get plugin status: %v\n", err)
+				}
+				os.Exit(1)
+			}
+			if jsonOut {
+				data, jsonErr := json.MarshalIndent(status, "", "  ")
+				if jsonErr != nil {
+					fmt.Fprintf(os.Stderr, "{\"error\":%q}\n", jsonErr.Error())
+					os.Exit(1)
+				}
+				fmt.Println(string(data))
+				return
+			}
+			fmt.Printf("server-%d plugins:\n", status.Server)
+			for _, p := range status.Plugins {
+				state := "not installed"
+				if p.Installed {
+					if p.Enabled {
+						state = "enabled"
+					} else {
+						state = "disabled"
+					}
+				}
+				version := p.Version
+				if version == "" {
+					version = "unknown"
+				}
+				fmt.Printf("  %-20s %-14s (%s)\n", p.Name, state, version)
+			}
+			return
 		case "weaponpaints":
 			if len(args) < 2 {
 				fmt.Fprintln(os.Stderr, "usage: csm weaponpaints <enable|disable|status|setup-db> [server]")
@@ -1096,6 +1151,8 @@ func printUsage() {
 	fmt.Println("  extract-map-data       Extract map thumbnails from VPKs (PNG + WEBP, plus 1280px WEBP thumbnails)")
 	fmt.Println("  list-bans <server>     List banned IP addresses for a server")
 	fmt.Println("  list-plugin-backups    List saved plugin snapshots available for rollback")
+	fmt.Println("  plugins status <server> [--json]")
+	fmt.Println("                         Show Metamod/CounterStrikeSharp/MatchZy/WeaponPaints install+enabled state for a server")
 	fmt.Println("  weaponpaints enable|disable <server>")
 	fmt.Println("                         Turn WeaponPaints skin testing on/off for one server (restarts it)")
 	fmt.Println("  weaponpaints status    Show WeaponPaints on/off state per server (--json for machine-readable)")
